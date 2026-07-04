@@ -12,7 +12,7 @@ Dependencies:
 Networking uses only the Python standard library (urllib), so wxPython is the
 only third-party requirement.
 
-Author: built for Tony's accessibility toolkit.
+Author: Tony Gebhard (https://github.com/tonygeb23) — MIT licensed.
 """
 
 import os
