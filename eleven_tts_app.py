@@ -42,10 +42,83 @@ API_BASE = "https://api.elevenlabs.io/v1"
 DEFAULT_MODEL = "eleven_multilingual_v2"
 MAX_HISTORY = 100
 
+DEFAULT_VOICE_SETTINGS = {
+    "stability": 0.5,
+    "similarity_boost": 0.75,
+    "style": 0.0,
+    "use_speaker_boost": True,
+    "speed": 1.0,
+}
+V3_STABILITY_OPTIONS = (
+    ("Creative", 0.0,
+     "More emotional and expressive, but more prone to hallucinations."),
+    ("Natural", 0.5,
+     "Balanced and neutral, and closest to the original voice recording."),
+    ("Robust", 1.0,
+     "Most stable and consistent, but less responsive to directional prompts."),
+)
+
+SETTING_DESCRIPTIONS = {
+    "stability": (
+        "Lower values allow more emotional variation. Higher values are more "
+        "consistent but can sound monotonous."),
+    "similarity_boost": (
+        "Higher values follow the original voice more closely, but can reproduce "
+        "artifacts from the source recording."),
+    "style": (
+        "Amplifies the speaker's original style. Values above zero can increase "
+        "latency and reduce stability."),
+    "use_speaker_boost": (
+        "Improves similarity to the original speaker, with slightly higher "
+        "latency."),
+    "speed": (
+        "Speech speed in percent, from 70 to 120. 100 is normal speed; lower "
+        "values are slower and higher values are faster."),
+}
+
 # Optional build-time key for personal/kiosk builds. Leave empty for normal
 # use — the app prompts on first run (Ctrl+K) or reads ELEVENLABS_API_KEY
 # from the environment.
 EMBEDDED_API_KEY = ""
+
+
+def model_setting_capabilities(model):
+    """Return the voice-setting controls supported by a TTS model."""
+    if model.get("model_id") == "eleven_v3":
+        return {
+            "stability": True,
+            "similarity_boost": False,
+            "style": False,
+            "use_speaker_boost": False,
+            "speed": False,
+            "v3_stability": True,
+        }
+    return {
+        "stability": True,
+        "similarity_boost": True,
+        "style": bool(model.get("can_use_style", False)),
+        "use_speaker_boost": bool(model.get("can_use_speaker_boost", False)),
+        "speed": True,
+        "v3_stability": False,
+    }
+
+
+def default_voice_settings_for_model(model):
+    """Return a fresh set of documented default settings for a model."""
+    capabilities = model_setting_capabilities(model)
+    return {
+        key: value for key, value in DEFAULT_VOICE_SETTINGS.items()
+        if capabilities.get(key)
+    }
+
+
+def voice_settings_payload(model, settings):
+    """Filter settings so unsupported fields are never sent to ElevenLabs."""
+    capabilities = model_setting_capabilities(model)
+    return {
+        key: settings[key] for key in DEFAULT_VOICE_SETTINGS
+        if capabilities.get(key) and key in settings
+    }
 
 
 def ensure_dirs():
@@ -161,9 +234,10 @@ class NamedAccessible(wx.Accessible):
     announce the control properly (wx.Window.SetName alone is not reliably
     surfaced to NVDA/JAWS for sliders on Windows)."""
 
-    def __init__(self, name):
+    def __init__(self, name, description=""):
         super().__init__()
         self._name = name
+        self._description = description
 
     def GetName(self, childId):
         # childId 0 is the control itself; 1..n are its items (list rows,
@@ -173,18 +247,43 @@ class NamedAccessible(wx.Accessible):
             return (wx.ACC_OK, self._name)
         return (wx.ACC_NOT_IMPLEMENTED, "")
 
+    def GetDescription(self, childId):
+        if childId == 0 and self._description:
+            return (wx.ACC_OK, self._description)
+        return (wx.ACC_NOT_IMPLEMENTED, "")
 
-def set_accessible_name(ctrl, name):
-    """Attach an accessible name to a control and keep the reference alive."""
+
+def set_accessible_name(ctrl, name, description=""):
+    """Attach accessible text to a control and keep the provider alive."""
     ctrl.SetName(name)
-    ctrl.SetToolTip(name)          # secondary announcement path
-    ctrl.SetHelpText(name)         # tertiary (JAWS reads help text on some ctrls)
+    accessible_text = f"{name}. {description}" if description else name
+    ctrl.SetToolTip(accessible_text)  # secondary announcement path
+    ctrl.SetHelpText(accessible_text)  # JAWS reads help text on some controls
     try:
-        acc = NamedAccessible(name)
+        acc = NamedAccessible(name, description)
         ctrl.SetAccessible(acc)
         ctrl._named_accessible = acc  # prevent garbage collection
     except Exception:
         pass  # non-Windows or MSAA unavailable; name/tooltip still apply
+
+
+def set_accessible_description(ctrl, description):
+    """Update a control description and notify assistive technologies."""
+    accessible_text = f"{ctrl.GetName()}. {description}"
+    ctrl.SetToolTip(accessible_text)
+    ctrl.SetHelpText(accessible_text)
+    accessible = getattr(ctrl, "_named_accessible", None)
+    if accessible is not None:
+        accessible._description = description
+    try:
+        wx.Accessible.NotifyEvent(
+            wx.ACC_EVENT_OBJECT_DESCRIPTIONCHANGE,
+            ctrl,
+            wx.OBJID_CLIENT,
+            wx.ACC_SELF,
+        )
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -350,6 +449,8 @@ class MainFrame(wx.Frame):
         self.client = None
         self.voices = []
         self.models = []
+        self.model_settings = {}
+        self.active_model_id = None
         self.current_voice = None          # dict from /voices
         self.current_audio_bytes = None    # last generated mp3 bytes
         self.temp_audio_path = None        # temp file used for playback
@@ -483,22 +584,47 @@ class MainFrame(wx.Frame):
             action_row.Add(b, 0, wx.RIGHT, 8)
         left.Add(action_row, 0, wx.ALL, 8)
 
-        # Voice settings (sliders)
+        # Voice settings (the visible controls depend on the selected model)
         settings_box = wx.StaticBox(panel, label="Voice settings")
         sb_sizer = wx.StaticBoxSizer(settings_box, wx.VERTICAL)
-        self.stability = self._add_slider(panel, sb_sizer, "Sta&bility", 50)
-        self.similarity = self._add_slider(panel, sb_sizer, "S&imilarity boost", 75)
-        self.style = self._add_slider(panel, sb_sizer, "St&yle exaggeration", 0)
-        self.speaker_boost = wx.CheckBox(panel, label="Speaker boost")
+        settings_parent = settings_box
+        self.settings_sizer = sb_sizer
+        self.setting_rows = {}
+        self.stability = self._add_slider(
+            settings_parent, sb_sizer, "Sta&bility", 50, "stability")
+        self.v3_stability = self._add_choice(
+            settings_parent, sb_sizer, "Sta&bility",
+            [name for name, _, _ in V3_STABILITY_OPTIONS],
+            1, "v3_stability")
+        self.similarity = self._add_slider(
+            settings_parent, sb_sizer, "S&imilarity boost", 75,
+            "similarity_boost")
+        self.style = self._add_slider(
+            settings_parent, sb_sizer, "St&yle exaggeration", 0, "style")
+        self.speed = self._add_slider(
+            settings_parent, sb_sizer, "Speed adj&ustment", 100, "speed", 70, 120)
+        self.speaker_boost = wx.CheckBox(
+            settings_parent, label="Speaker b&oost")
         self.speaker_boost.SetValue(True)
-        self.speaker_boost.SetName("Speaker boost")
-        sb_sizer.Add(self.speaker_boost, 0, wx.ALL, 6)
-        left.Add(sb_sizer, 0, wx.EXPAND | wx.ALL, 8)
-
+        set_accessible_name(
+            self.speaker_boost, "Speaker boost",
+            SETTING_DESCRIPTIONS["use_speaker_boost"])
+        speaker_row = wx.BoxSizer(wx.HORIZONTAL)
+        speaker_row.Add(self.speaker_boost, 0)
+        sb_sizer.Add(speaker_row, 0, wx.EXPAND | wx.ALL, 6)
+        self.setting_rows["use_speaker_boost"] = speaker_row
+        self.reset_settings_btn = wx.Button(
+            settings_parent, label="&Reset Settings")
+        set_accessible_name(
+            self.reset_settings_btn,
+            "Reset voice settings for the selected model",
+            "Restores the documented defaults for the current model only.")
+        sb_sizer.Add(self.reset_settings_btn, 0, wx.ALL, 6)
         outer.Add(left, 3, wx.EXPAND)
 
-        # ---- Right column: history ---- #
+        # ---- Right column: settings + history ---- #
         right = wx.BoxSizer(wx.VERTICAL)
+        right.Add(sb_sizer, 0, wx.EXPAND | wx.ALL, 8)
         hist_lbl = wx.StaticText(panel, label="&History:")
         right.Add(hist_lbl, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
         self.history_list = wx.ListBox(panel, style=wx.LB_SINGLE)
@@ -522,6 +648,10 @@ class MainFrame(wx.Frame):
 
         # Bindings
         self.voice_btn.Bind(wx.EVT_BUTTON, self.on_choose_voice)
+        self.model_choice.Bind(wx.EVT_CHOICE, self.on_model_changed)
+        self.v3_stability.Bind(wx.EVT_CHOICE, self.on_v3_stability_changed)
+        self.reset_settings_btn.Bind(wx.EVT_BUTTON, self.on_reset_settings)
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
         self.generate_btn.Bind(wx.EVT_BUTTON, self.on_generate)
         self.play_btn.Bind(wx.EVT_BUTTON, self.on_play_pause)
         self.stop_btn.Bind(wx.EVT_BUTTON, self.on_stop)
@@ -532,19 +662,37 @@ class MainFrame(wx.Frame):
         self.hist_load_btn.Bind(wx.EVT_BUTTON, self.on_hist_load)
         self.hist_del_btn.Bind(wx.EVT_BUTTON, self.on_hist_delete)
 
-    def _add_slider(self, panel, sizer, label, default):
+        self.configure_model_settings(self._default_model_info(), remember_current=False)
+
+    def _add_slider(self, panel, sizer, label, default, key,
+                    minimum=0, maximum=100):
         plain = label.replace("&", "")
         row = wx.BoxSizer(wx.HORIZONTAL)
         lbl = wx.StaticText(panel, label=label + ":", size=(150, -1))
         row.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        slider = wx.Slider(panel, value=default, minValue=0, maxValue=100,
+        slider = wx.Slider(panel, value=default, minValue=minimum, maxValue=maximum,
                            style=wx.SL_HORIZONTAL | wx.SL_LABELS)
         # Wire the name into the MSAA layer so tabbing announces e.g.
         # "Stability, slider, 50" instead of just "slider".
-        set_accessible_name(slider, plain)
+        set_accessible_name(slider, plain, SETTING_DESCRIPTIONS[key])
         row.Add(slider, 1, wx.ALIGN_CENTER_VERTICAL)
         sizer.Add(row, 0, wx.EXPAND | wx.ALL, 6)
+        self.setting_rows[key] = row
         return slider
+
+    def _add_choice(self, panel, sizer, label, choices, default, key):
+        plain = label.replace("&", "")
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl = wx.StaticText(panel, label=label + ":", size=(150, -1))
+        row.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        choice = wx.Choice(panel, choices=choices)
+        choice.SetSelection(default)
+        description = "Choose how expressive or consistent Eleven v3 should be."
+        set_accessible_name(choice, plain, description)
+        row.Add(choice, 1, wx.ALIGN_CENTER_VERTICAL)
+        sizer.Add(row, 0, wx.EXPAND | wx.ALL, 6)
+        self.setting_rows[key] = row
+        return choice
 
     def _build_media(self):
         # Hidden audio backend. It still loads and plays while not shown.
@@ -560,12 +708,34 @@ class MainFrame(wx.Frame):
         self.media.Bind(wx.media.EVT_MEDIA_FINISHED, self.on_media_finished)
         self.media.Bind(wx.media.EVT_MEDIA_STOP, self.on_media_finished)
 
+    def on_char_hook(self, evt):
+        if (wx.Platform != "__WXMAC__"
+                and evt.GetModifiers() == wx.MOD_ALT
+                and evt.GetKeyCode() == ord("U")
+                and self.speed.IsShownOnScreen()):
+            self.speed.SetFocus()
+            return
+        evt.Skip()
+
     # -- Accessibility helper ------------------------------------------------ #
 
     def announce(self, message, focus_ctrl=None):
         """Update the status bar and optionally move focus so a screen reader
         speaks the new state."""
         self.SetStatusText(message)
+        status_bar = self.GetStatusBar()
+        if status_bar is not None:
+            status_bar.SetName(message)
+            status_bar.SetHelpText(message)
+            try:
+                wx.Accessible.NotifyEvent(
+                    wx.ACC_EVENT_OBJECT_NAMECHANGE,
+                    status_bar,
+                    wx.OBJID_CLIENT,
+                    wx.ACC_SELF,
+                )
+            except Exception:
+                pass
         if focus_ctrl is not None:
             focus_ctrl.SetFocus()
 
@@ -645,6 +815,10 @@ class MainFrame(wx.Frame):
         tts_models = [m for m in models if m.get("can_do_text_to_speech", True)]
         if not tts_models:
             return
+        if self.active_model_id:
+            previous = self.model_by_id(self.active_model_id)
+            self.model_settings[self.active_model_id] = (
+                self._read_setting_controls(previous))
         self.models = tts_models
         labels = [m.get("name", m.get("model_id", "?")) for m in tts_models]
         self.model_choice.Set(labels)
@@ -653,13 +827,125 @@ class MainFrame(wx.Frame):
         idx = next((i for i, m in enumerate(tts_models)
                     if m.get("model_id") == want), 0)
         self.model_choice.SetSelection(idx)
+        self.configure_model_settings(tts_models[idx], remember_current=False)
 
-    def selected_model_id(self):
+    def _default_model_info(self):
+        return {
+            "model_id": DEFAULT_MODEL,
+            "name": "Eleven Multilingual v2",
+            "can_use_style": True,
+            "can_use_speaker_boost": True,
+        }
+
+    def model_by_id(self, model_id):
+        return next((m for m in self.models
+                     if m.get("model_id") == model_id),
+                    self._default_model_info())
+
+    def selected_model(self):
         if self.models:
             idx = self.model_choice.GetSelection()
             if 0 <= idx < len(self.models):
-                return self.models[idx].get("model_id", DEFAULT_MODEL)
-        return DEFAULT_MODEL
+                return self.models[idx]
+        return self._default_model_info()
+
+    def selected_model_id(self):
+        return self.selected_model().get("model_id", DEFAULT_MODEL)
+
+    def _read_setting_controls(self, model):
+        capabilities = model_setting_capabilities(model)
+        settings = {}
+        if capabilities["v3_stability"]:
+            idx = self.v3_stability.GetSelection()
+            if idx == wx.NOT_FOUND:
+                idx = 1
+            settings["stability"] = V3_STABILITY_OPTIONS[idx][1]
+        else:
+            settings["stability"] = self.stability.GetValue() / 100.0
+        if capabilities["similarity_boost"]:
+            settings["similarity_boost"] = self.similarity.GetValue() / 100.0
+        if capabilities["style"]:
+            settings["style"] = self.style.GetValue() / 100.0
+        if capabilities["use_speaker_boost"]:
+            settings["use_speaker_boost"] = self.speaker_boost.GetValue()
+        if capabilities["speed"]:
+            settings["speed"] = self.speed.GetValue() / 100.0
+        return settings
+
+    def _write_setting_controls(self, model, settings):
+        capabilities = model_setting_capabilities(model)
+        stability = settings.get("stability", DEFAULT_VOICE_SETTINGS["stability"])
+        if capabilities["v3_stability"]:
+            idx = min(range(len(V3_STABILITY_OPTIONS)),
+                      key=lambda i: abs(V3_STABILITY_OPTIONS[i][1] - stability))
+            self.v3_stability.SetSelection(idx)
+            set_accessible_description(
+                self.v3_stability, V3_STABILITY_OPTIONS[idx][2])
+        else:
+            self.stability.SetValue(round(stability * 100))
+        self.similarity.SetValue(round(settings.get(
+            "similarity_boost", DEFAULT_VOICE_SETTINGS["similarity_boost"]) * 100))
+        self.style.SetValue(round(settings.get(
+            "style", DEFAULT_VOICE_SETTINGS["style"]) * 100))
+        self.speaker_boost.SetValue(settings.get(
+            "use_speaker_boost", DEFAULT_VOICE_SETTINGS["use_speaker_boost"]))
+        self.speed.SetValue(round(settings.get(
+            "speed", DEFAULT_VOICE_SETTINGS["speed"]) * 100))
+
+    def configure_model_settings(self, model, remember_current=True, announce=False):
+        if remember_current and self.active_model_id:
+            previous = self.model_by_id(self.active_model_id)
+            self.model_settings[self.active_model_id] = self._read_setting_controls(previous)
+
+        model_id = model.get("model_id", DEFAULT_MODEL)
+        capabilities = model_setting_capabilities(model)
+        settings = self.model_settings.get(
+            model_id, default_voice_settings_for_model(model))
+        self._write_setting_controls(model, settings)
+        for key, row in self.setting_rows.items():
+            visible = capabilities.get(key, False)
+            if key == "stability" and capabilities["v3_stability"]:
+                visible = False
+            self.settings_sizer.Show(row, visible, recursive=True)
+        self.active_model_id = model_id
+        self.settings_sizer.Layout()
+        self.panel.Layout()
+
+        if announce:
+            visible = []
+            if capabilities["v3_stability"]:
+                visible.append("stability profile")
+            else:
+                visible.extend(("stability", "similarity", "speed"))
+                if capabilities["style"]:
+                    visible.append("style")
+                if capabilities["use_speaker_boost"]:
+                    visible.append("speaker boost")
+            name = model.get("name", model_id)
+            self.announce(
+                f"Model set to {name}. Available settings: {', '.join(visible)}.")
+
+    def on_model_changed(self, evt):
+        self.configure_model_settings(
+            self.selected_model(), remember_current=True, announce=True)
+        evt.Skip()
+
+    def on_v3_stability_changed(self, evt):
+        idx = self.v3_stability.GetSelection()
+        if idx != wx.NOT_FOUND:
+            name, _value, description = V3_STABILITY_OPTIONS[idx]
+            set_accessible_description(self.v3_stability, description)
+            self.announce(f"Stability {name}. {description}")
+        evt.Skip()
+
+    def on_reset_settings(self, _evt):
+        model = self.selected_model()
+        model_id = model.get("model_id", DEFAULT_MODEL)
+        defaults = default_voice_settings_for_model(model)
+        self.model_settings[model_id] = defaults
+        self._write_setting_controls(model, defaults)
+        name = model.get("name", model_id)
+        self.announce(f"Voice settings reset for {name}.")
 
     def on_choose_voice(self, _evt):
         if not self.voices:
@@ -688,12 +974,8 @@ class MainFrame(wx.Frame):
     # -- Generation ---------------------------------------------------------- #
 
     def current_voice_settings(self):
-        return {
-            "stability": self.stability.GetValue() / 100.0,
-            "similarity_boost": self.similarity.GetValue() / 100.0,
-            "style": self.style.GetValue() / 100.0,
-            "use_speaker_boost": self.speaker_boost.GetValue(),
-        }
+        model = self.selected_model()
+        return voice_settings_payload(model, self._read_setting_controls(model))
 
     def on_generate(self, _evt):
         if not self.require_client():

@@ -16,12 +16,15 @@ afterthought. Companion to [restream-a11y](https://github.com/tonygeb23/restream
 - **Voice picker** — a searchable, arrow-key list of every voice on your account.
 - **Compose box** — a large multiline editor with a live character count.
 - **Model selector** — pulls your account's available TTS models.
-- **Voice settings** — stability, similarity boost, style, and speaker boost sliders.
+- **Model-aware voice settings** — the available stability, similarity, speed,
+  style, and speaker boost controls update automatically for the selected model,
+  with a button to restore that model's recommended defaults.
 - **Generate / Play / Pause / Stop / Save** — all wired to buttons *and* shortcuts.
 - **History** — every generation is saved and replayable; reload text into the editor,
   replay the audio, or delete items. History and audio persist between sessions.
 - **Fully accessible** — every control has an accessible name, an access key
-  (Alt+letter), and status changes are spoken via the status bar and focus moves.
+  (Alt+letter), voice-setting descriptions explain their effects, and status
+  changes are spoken via the status bar and focus moves.
 
 ## Setup
 
