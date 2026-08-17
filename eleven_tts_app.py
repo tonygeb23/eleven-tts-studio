@@ -16,6 +16,7 @@ Author: Tony Gebhard (https://github.com/tonygeb23) — MIT licensed.
 """
 
 import os
+import sys
 import json
 import threading
 import tempfile
@@ -548,10 +549,20 @@ class MainFrame(wx.Frame):
 
     def _build_media(self):
         # Hidden audio backend. It still loads and plays while not shown.
+        backend = None
+        if sys.platform == "win32":
+            backend = wx.media.MEDIABACKEND_WMP10
+        elif sys.platform.startswith("linux"):
+            backend = wx.media.MEDIABACKEND_GSTREAMER
+
         try:
-            self.media = wx.media.MediaCtrl(
-                self.panel, style=wx.SIMPLE_BORDER,
-                szBackend=wx.media.MEDIABACKEND_WMP10)
+            if backend is None:
+                self.media = wx.media.MediaCtrl(
+                    self.panel, style=wx.SIMPLE_BORDER)
+            else:
+                self.media = wx.media.MediaCtrl(
+                    self.panel, style=wx.SIMPLE_BORDER,
+                    szBackend=backend)
         except Exception:
             self.media = wx.media.MediaCtrl(self.panel)
         self.media.Hide()
