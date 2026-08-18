@@ -148,7 +148,7 @@ class ElevenLabsClient:
         return self._request(
             "POST", f"/text-to-speech/{voice_id}",
             extra_headers=headers, data=body,
-            query={"output_format": output_format}, timeout=120,
+            query={"output_format": output_format}, timeout=240,
         )
 
 
