@@ -38,7 +38,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 HISTORY_PATH = os.path.join(CONFIG_DIR, "history.json")
 AUDIO_DIR = os.path.join(CONFIG_DIR, "audio")
 
-API_BASE = "https://api.elevenlabs.io/v1"
+API_BASE = "https://api.elevenlabs.io"
 DEFAULT_MODEL = "eleven_multilingual_v2"
 MAX_HISTORY = 100
 
@@ -123,32 +123,93 @@ class ElevenLabsClient:
         except Exception as exc:  # noqa: BLE001 - surface anything to the UI
             raise ElevenLabsError(str(exc))
 
+    @staticmethod
+    def _decode_json(raw, description):
+        try:
+            return json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ElevenLabsError(
+                f"Invalid {description} response from the server.") from exc
+
     def list_voices(self):
-        raw = self._request("GET", "/voices")
-        data = json.loads(raw)
-        return data.get("voices", [])
+        """Return every available voice using the current paginated API."""
+        voices = []
+        next_page_token = None
+        seen_tokens = set()
+
+        while True:
+            query = {
+                "page_size": 100,
+                "include_total_count": "false",
+            }
+            if next_page_token is not None:
+                query["next_page_token"] = next_page_token
+
+            raw = self._request("GET", "/v2/voices", query=query)
+            data = self._decode_json(raw, "voice list")
+            page_voices = data.get("voices") if isinstance(data, dict) else None
+            has_more = data.get("has_more") if isinstance(data, dict) else None
+            if (not isinstance(page_voices, list)
+                    or not isinstance(has_more, bool)
+                    or any(
+                        not isinstance(voice, dict)
+                        or not isinstance(voice.get("voice_id"), str)
+                        or not voice["voice_id"].strip()
+                        for voice in page_voices
+                    )):
+                raise ElevenLabsError(
+                    "Invalid voice list response from the server.")
+            voices.extend(page_voices)
+
+            if not has_more:
+                return voices
+
+            next_page_token = data.get("next_page_token")
+            if (not isinstance(next_page_token, str)
+                    or not next_page_token
+                    or next_page_token in seen_tokens):
+                raise ElevenLabsError(
+                    "Invalid voice list pagination response from the server.")
+            seen_tokens.add(next_page_token)
 
     def list_models(self):
-        raw = self._request("GET", "/models")
-        return json.loads(raw)
+        raw = self._request("GET", "/v1/models")
+        models = self._decode_json(raw, "model list")
+        if (not isinstance(models, list)
+                or any(
+                    not isinstance(model, dict)
+                    or not isinstance(model.get("model_id"), str)
+                    or not model["model_id"].strip()
+                    for model in models
+                )):
+            raise ElevenLabsError(
+                "Invalid model list response from the server.")
+        return models
 
     def check_key(self):
         """Return the account's subscription info; raises on a bad key."""
-        raw = self._request("GET", "/user/subscription")
-        return json.loads(raw)
+        raw = self._request("GET", "/v1/user/subscription")
+        subscription = self._decode_json(raw, "subscription")
+        if not isinstance(subscription, dict):
+            raise ElevenLabsError(
+                "Invalid subscription response from the server.")
+        return subscription
 
     def text_to_speech(self, voice_id, text, model_id, voice_settings,
                        output_format="mp3_44100_128"):
+        if not isinstance(voice_id, str) or not voice_id.strip():
+            raise ElevenLabsError("Invalid voice ID.")
         body = json.dumps({
             "text": text,
             "model_id": model_id,
             "voice_settings": voice_settings,
         }).encode("utf-8")
         headers = {"accept": "audio/mpeg", "content-type": "application/json"}
+        encoded_voice_id = urllib.parse.quote(voice_id, safe="")
         return self._request(
-            "POST", f"/text-to-speech/{voice_id}",
+            "POST", f"/v1/text-to-speech/{encoded_voice_id}",
             extra_headers=headers, data=body,
-            query={"output_format": output_format}, timeout=120,
+            query={"output_format": output_format}, timeout=240,
         )
 
 
